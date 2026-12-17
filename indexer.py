@@ -7,6 +7,12 @@ import os, sys, re, json, math, sqlite3, hashlib, argparse, subprocess, datetime
 import numpy as np
 from PIL import Image, ImageOps
 
+# settings from local.env next to this file (run.sh / run_index.sh also load it), unless already set
+for _l in (open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "local.env")).read().splitlines()
+           if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "local.env")) else []):
+    _k, _, _v = _l.partition("=")
+    if _l.strip() and not _l.lstrip().startswith("#") and _v:
+        os.environ.setdefault(_k.strip(), os.path.expanduser(_v.strip().strip('"')))
 LIB = os.environ.get("PHOTOLIB", os.path.expanduser("~/photo-library"))
 META = f"{LIB}/.library"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -362,15 +368,16 @@ def cluster_faces(c, link=0.50, merge=0.58, chunk=5000):
         lab = AgglomerativeClustering(n_clusters=None, metric="cosine", linkage="average",
                                       distance_threshold=1 - link).fit_predict(X)
         for k in set(lab): groups.append([ids[j] for j in range(len(ids)) if lab[j] == k])
-    cents = [E[[pos[i] for i in g]].mean(0) for g in groups]; cents = [x / np.linalg.norm(x) for x in cents]
-    # merge across chunks (strict)
+    # merge across chunks with true average linkage: mean(A)·mean(B) of unit vectors = average pairwise
+    # similarity. (Normalising the means first let big mixed groups swallow everyone: one "mummy" group got 7,808 faces.)
+    cents = [E[[pos[i] for i in g]].mean(0) for g in groups]
     changed = True
     while changed and len(cents) > 1 and len(good) > chunk:
         changed = False
         C = np.stack(cents); S = C @ C.T; np.fill_diagonal(S, -1)
         a_, b_ = np.unravel_index(np.argmax(S), S.shape)
-        if S[a_, b_] >= merge:
-            groups[a_] += groups[b_]; m = E[[pos[x] for x in groups[a_]]].mean(0); cents[a_] = m / np.linalg.norm(m)
+        if S[a_, b_] >= link:
+            groups[a_] += groups[b_]; cents[a_] = E[[pos[x] for x in groups[a_]]].mean(0)
             del groups[b_]; del cents[b_]; changed = True
     c.execute("update faces set cluster=null where person_id is null")
     order = sorted(range(len(groups)), key=lambda k: -len(groups[k]))
@@ -499,7 +506,9 @@ def questions(c):
         for (cl,) in c.execute("select distinct cluster from faces where person_id is null and cluster is not null").fetchall():
             ids = [x[0] for x in c.execute("select id from faces where cluster=?", (cl,)) if x[0] in pos]
             if not ids: continue
-            m = E[[pos[i] for i in ids]].mean(0); m /= np.linalg.norm(m)
+            m = E[[pos[i] for i in ids]].mean(0)
+            if len(ids) > 1 and float(m @ m) < 0.45: continue  # a mixed group: never ask to name it all at once
+            m /= np.linalg.norm(m)
             best = max(pc.items(), key=lambda kv: float(kv[1] @ m))
             s = float(best[1] @ m)
             if s >= 0.30:

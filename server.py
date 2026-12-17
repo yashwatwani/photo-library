@@ -28,6 +28,12 @@ from pydantic import BaseModel
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
+# settings from local.env next to this file (run.sh / run_index.sh also load it), unless already set
+for _l in (open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "local.env")).read().splitlines()
+           if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "local.env")) else []):
+    _k, _, _v = _l.partition("=")
+    if _l.strip() and not _l.lstrip().startswith("#") and _v:
+        os.environ.setdefault(_k.strip(), os.path.expanduser(_v.strip().strip('"')))
 HERE = Path(__file__).parent
 LIB = Path(os.environ.get("PHOTOLIB") or "~/photo-library").expanduser()
 LD = LIB / ".library"
@@ -890,8 +896,30 @@ def assign_faces(c, face_ids, pid, ops):
         c.execute("UPDATE people SET cover_face=? WHERE id=?", (face_ids[0], pid))
 
 
-def cluster_faces(c, cluster):
-    return [r["id"] for r in c.execute("SELECT id FROM faces WHERE cluster=? AND person_id IS NULL", (cluster,))]
+_emb = {"mt": None}
+
+
+def face_vectors():
+    """SFace embeddings (unit vectors) by face id, reloaded when the indexer rewrites them."""
+    fe, fi = LD / "face_emb.npy", LD / "face_ids.npy"
+    if not fe.exists():
+        return None, None
+    mt = fe.stat().st_mtime
+    if _emb["mt"] != mt:
+        _emb.update(mt=mt, E=np.load(fe).astype(np.float32), pos={int(f): k for k, f in enumerate(np.load(fi))})
+    return _emb["E"], _emb["pos"]
+
+
+def cluster_faces(c, cluster, ref=None, min_sim=0.45):
+    """Faces of a cluster to name. With ref (face ids the user actually saw / the person's own faces), keep only
+    faces that look like them, so a mixed group can never pull thousands of strangers into one name."""
+    ids = [r["id"] for r in c.execute("SELECT id FROM faces WHERE cluster=? AND person_id IS NULL", (cluster,))]
+    E, pos = face_vectors()
+    ref = [f for f in (ref or []) if pos and f in pos]
+    if E is None or not ref:
+        return ids
+    m = E[[pos[f] for f in ref]].mean(0); m /= np.linalg.norm(m) + 1e-9
+    return [f for f in ids if f in pos and float(E[pos[f]] @ m) >= min_sim] or [f for f in ids if f in ref]
 
 
 class NameBody(BaseModel):
@@ -930,7 +958,8 @@ def cluster_name(cluster: int, b: NameBody):
     ops = []
     with conn() as c:
         pid, _ = get_or_create_person(c, b.name, ops)
-        assign_faces(c, cluster_faces(c, cluster), pid, ops)
+        shown = [r["id"] for r in c.execute("SELECT id FROM faces WHERE cluster=? AND person_id IS NULL ORDER BY score DESC LIMIT 8", (cluster,))]
+        assign_faces(c, cluster_faces(c, cluster, shown), pid, ops)
         log(c, "name_cluster", None, {"cluster": cluster, "name": b.name, "ops": ops}, new_batch())
     return {"ok": True, "person_id": pid}
 
@@ -1002,7 +1031,9 @@ def hydrate_question(c, q):
     if kind == "same_person" and pl.get("person_id"):
         r = one(c, "SELECT name FROM people WHERE id=?", (pl["person_id"],))
         out["person_name"] = r["name"] if r else None
-        pf = one(c, "SELECT id FROM faces WHERE person_id=? ORDER BY score DESC LIMIT 1", (pl["person_id"],))
+        # reference face: the one they were named from (cover), else their best-scoring face
+        pf = one(c, "SELECT f.id FROM faces f JOIN people p ON p.cover_face=f.id AND f.person_id=p.id WHERE p.id=?", (pl["person_id"],)) \
+            or one(c, "SELECT id FROM faces WHERE person_id=? ORDER BY score DESC LIMIT 1", (pl["person_id"],))
         out["person_face"] = f"/face/{pf['id']}" if pf else None
     if kind == "what":
         r = one(c, "SELECT label FROM event_labels WHERE event=?", (pl.get("event"),))
@@ -1048,11 +1079,12 @@ def question_answer(qid: int, b: Answer):
         kind = q["kind"]
         if kind == "who":
             pid, _ = get_or_create_person(c, ans, ops)
-            fids = cluster_faces(c, pl["cluster"]) if pl.get("cluster") is not None else list(pl.get("faces") or [])
+            fids = cluster_faces(c, pl["cluster"], pl.get("faces")) if pl.get("cluster") is not None else list(pl.get("faces") or [])
             assign_faces(c, fids, pid, ops)
         elif kind == "same_person":
             if ans.lower() in ("yes", "y"):
-                fids = cluster_faces(c, pl["cluster"]) if pl.get("cluster") is not None else list(pl.get("faces") or [])
+                own = [r["id"] for r in c.execute("SELECT id FROM faces WHERE person_id=? AND confirmed=1", (pl["person_id"],))]
+                fids = cluster_faces(c, pl["cluster"], own + list(pl.get("faces") or [])[:3]) if pl.get("cluster") is not None else list(pl.get("faces") or [])
                 assign_faces(c, fids, pl["person_id"], ops)
             elif ans.lower() not in ("no", "n"):
                 raise HTTPException(400, "answer yes or no")

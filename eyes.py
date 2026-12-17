@@ -13,6 +13,12 @@ import mediapipe as mp
 
 pillow_heif.register_heif_opener()
 HERE = os.path.dirname(os.path.abspath(__file__))
+# settings from local.env next to this file (run.sh / run_index.sh also load it), unless already set
+for _l in (open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "local.env")).read().splitlines()
+           if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "local.env")) else []):
+    _k, _, _v = _l.partition("=")
+    if _l.strip() and not _l.lstrip().startswith("#") and _v:
+        os.environ.setdefault(_k.strip(), os.path.expanduser(_v.strip().strip('"')))
 LIB = os.environ.get("PHOTOLIB", os.path.expanduser("~/photo-library"))
 DB = f"{LIB}/.library/library.db"
 MIN_PX = 40        # faces smaller than this (in a 1600 px image) are too small to judge
