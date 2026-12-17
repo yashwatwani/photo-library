@@ -369,7 +369,7 @@ def cluster_faces(c, link=0.50, merge=0.58, chunk=5000):
                                       distance_threshold=1 - link).fit_predict(X)
         for k in set(lab): groups.append([ids[j] for j in range(len(ids)) if lab[j] == k])
     # merge across chunks with true average linkage: mean(A)·mean(B) of unit vectors = average pairwise
-    # similarity. (Normalising the means first let big mixed groups swallow everyone: one "mummy" group got 7,808 faces.)
+    # similarity. (Normalising the means first let big mixed groups swallow everyone: one named group swallowed 7,808 faces.)
     cents = [E[[pos[i] for i in g]].mean(0) for g in groups]
     changed = True
     while changed and len(cents) > 1 and len(good) > chunk:
