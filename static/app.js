@@ -534,7 +534,13 @@ async function loadQuestion(box) {
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
     inp.removeAttribute('list');
     box.append(left, h('h2', {}, 'What event is this?'), photos(true), h('div', { class: 'dim', style: 'text-align:center' }, `folder: ${q.event || ''}` + (q.guess ? ` · guess: ${q.guess}` : '')),
-      h('div', { class: 'qin' }, inp, h('button', { class: 'btn pri', onclick: save }, 'Save')), h('div', { class: 'qact' }, skip));
+      h('div', { class: 'qin' }, inp, h('button', { class: 'btn pri', onclick: save }, 'Save')),
+      h('div', { class: 'qact' }, skip, h('button', { class: 'btn bad', onclick: async () => {
+        const isChat = /^WhatsApp\//.test(q.event || '');
+        if (!confirm(`Move every photo and video in this ${isChat ? 'chat' : 'folder'} to the Mac Trash? (Undo brings them back.)`)) return;
+        try { const r = await api('/api/events/delete', 'POST', { events: [q.event] }); toast(`${r.n} moved to Mac Trash`, { undo: true }); skip.click(); refreshStats(); }
+        catch (e) { toast(e.message, { err: true }); }
+      } }, /^WhatsApp\//.test(q.event || '') ? 'Delete whole chat' : 'Delete whole folder')));
     setTimeout(() => inp.focus(), 50);
   } else if (k === 'when') {
     const inp = field('Date: 2026-12-15 or 15 Dec 2026', q.guess);
