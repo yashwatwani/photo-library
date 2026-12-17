@@ -314,6 +314,9 @@ def stats():
         rv = {r["review_reason"]: r["n"] for r in c.execute(
             "SELECT review_reason, COUNT(*) n FROM items WHERE status='review' AND reviewed=0 GROUP BY review_reason")}
         rv["dups"] = len(dup_group_ids(c))
+        if one(c, "SELECT 1 x FROM sqlite_master WHERE name='chat_flags'"):
+            rv["chats"] = one(c, """SELECT COUNT(*) n FROM chat_flags f WHERE f.decided IS NULL
+                                    AND EXISTS(SELECT 1 FROM items i WHERE i.event=f.event AND i.status!='trashed')""")["n"]
         s["review"] = rv
         s["questions"] = {r["kind"]: r["n"] for r in c.execute(
             "SELECT kind, COUNT(*) n FROM questions WHERE answer IS NULL AND COALESCE(skipped,0)=0 GROUP BY kind")}
@@ -787,6 +790,8 @@ def review_dups(limit: int = 30, offset: int = 0, kind: str = ""):
 
 @app.get("/api/review/{reason}")
 def review(reason: str, limit: int = 200, offset: int = 0, kind: str = ""):
+    if reason == "chats":  # declared further down; this route is matched first
+        return review_chats()
     if reason not in ("blurry_only", "no_people", "junk"):
         raise HTTPException(404, "unknown reason")
     k, kp = ((" AND i.kind=?", (kind,)) if kind in ("photo", "video") else ("", ()))
@@ -817,6 +822,33 @@ def review_all(reason: str, b: PileAll):
         for i in ids:
             (do_delete if b.action == "delete" else do_keep)(c, i, bt)
     return {"ok": True, "n": len(ids)}
+
+
+CHAT_KINDS = {"property": "Property / room listings", "ad": "Ads & promotions", "receipt": "Payments & screenshots", "car": "Car-sale photos"}
+
+
+@app.get("/api/review/chats")
+def review_chats():
+    """WhatsApp chats that are mostly listings, ads or receipts (indexer stage 'chats'), with a few sample photos."""
+    with conn() as c:
+        if not one(c, "SELECT 1 x FROM sqlite_master WHERE name='chat_flags'"):
+            return {"chats": []}
+        out = []
+        for f in rows(c, """SELECT f.event, f.kind, f.clutter, f.faces, COUNT(i.id) n FROM chat_flags f JOIN items i ON i.event=f.event
+                            AND i.status!='trashed' WHERE f.decided IS NULL GROUP BY f.event ORDER BY n DESC"""):
+            f["reason"] = CHAT_KINDS.get(f["kind"], f["kind"])
+            f["saved"] = not re.fullmatch(r"WhatsApp/[0-9+\- ]+", f["event"])
+            f["thumbs"] = [f"/thumb/{r['id']}" for r in rows(c, "SELECT id FROM items WHERE event=? AND status!='trashed' ORDER BY RANDOM() LIMIT 6", (f["event"],))]
+            out.append(f)
+        return {"chats": out}
+
+
+@app.post("/api/review/chats/keep")
+def review_chats_keep(b: EventList):
+    with conn() as c:
+        for ev in b.events:
+            c.execute("UPDATE chat_flags SET decided='keep' WHERE event=?", (ev,))
+    return {"ok": True, "n": len(b.events)}
 
 
 class Resolve(BaseModel):

@@ -16,5 +16,5 @@ $CPU $PY indexer.py --stages faces                          # face detection + e
 if [[ -x .venv-eyes/bin/python ]]; then
   $CPU .venv-eyes/bin/python eyes.py                        # eyes open / facing camera (optional, MediaPipe)
 fi
-$PY indexer.py --stages cluster,neighbours,groups,questions
+$PY indexer.py --stages cluster,neighbours,groups,questions,chats
 echo "INDEX DONE $(date)"

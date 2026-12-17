@@ -570,14 +570,15 @@ let rSub = 'dups', rKind = '';
 async function viewReview(main) {
   await refreshStats();
   const rv = (stats && stats.review) || {};
-  const subs = [['dups', 'Duplicates', rv.dups], ['blurry_only', 'Blurry', rv.blurry_only], ['no_people', 'No people', rv.no_people], ['junk', 'Junk', rv.junk]];
+  const subs = [['dups', 'Duplicates', rv.dups], ['blurry_only', 'Blurry', rv.blurry_only], ['no_people', 'No people', rv.no_people], ['junk', 'Junk', rv.junk], ['chats', 'Chats to clear', rv.chats]];
   main.append(h('div', { class: 'chips', style: 'margin:6px 0' }, subs.map(([k, l, n]) =>
     h('span', { class: 'chip' + (rSub === k ? ' on' : ''), onclick: () => { rSub = k; show('review'); } }, `${l} (${n || 0})`))),
     h('div', { class: 'chips', style: 'margin:0 0 6px' }, [['', 'Photos + videos'], ['photo', 'Photos only'], ['video', 'Videos only']].map(([k, l]) =>
       h('span', { class: 'chip' + (rKind === k ? ' on' : ''), onclick: () => { rKind = k; show('review'); } }, l))),
     h('div', { class: 'note' }, TRASH_NOTE + ' Every action can be undone.'));
   const body = h('div'); main.append(body);
-  if (rSub === 'dups') reviewDups(body);
+  if (rSub === 'chats') reviewChats(body);
+  else if (rSub === 'dups') reviewDups(body);
   else reviewPile(body, rSub);
 }
 function bumpChip(n) { const c = $('#main .chip.on'); if (c) c.textContent = c.textContent.replace(/\(\d+\)$/, `(${Math.max(0, n)})`); }
@@ -713,6 +714,49 @@ async function reviewPile(body, reason, offset = 0) {
       h('span', { style: 'flex:1' }), h('button', { class: 'btn', onclick: whole('keep') }, `Keep whole pile (${res.total})`),
       h('button', { class: 'btn bad', onclick: whole('delete') }, `Delete whole pile (${res.total})`)),
     grid, h('div', { class: 'sticky' }, delBtn, keepBtn, allBtn, noneBtn));
+  paint();
+}
+
+// Whole WhatsApp chats that are mostly listings / ads / receipts: tick chats, delete or keep them together.
+async function reviewChats(body) {
+  let res;
+  try { res = await api('/api/review/chats'); } catch (e) { body.append(h('div', { class: 'empty' }, 'Error: ' + e.message)); return; }
+  if (!res.chats.length) { body.append(h('div', { class: 'empty' }, 'No chats left to clear.')); return; }
+  const sel = new Set(res.chats.filter((c) => !c.saved).map((c) => c.event));
+  const cards = {};
+  const delBtn = h('button', { class: 'btn bad' }), keepBtn = h('button', { class: 'btn good' });
+  const paint = () => {
+    for (const c of res.chats) cards[c.event].classList.toggle('sel', sel.has(c.event));
+    const n = res.chats.filter((c) => sel.has(c.event)).reduce((a, c) => a + c.n, 0);
+    delBtn.textContent = `Delete ticked chats (${sel.size} · ${n} photos)`; delBtn.disabled = !sel.size;
+    keepBtn.textContent = `Keep ticked (${sel.size})`; keepBtn.disabled = !sel.size;
+  };
+  const done = (evs) => { for (const e of evs) { cards[e].remove(); sel.delete(e); } res.chats = res.chats.filter((c) => !evs.includes(c.event)); paint(); refreshStats(); if (!res.chats.length) show('review', null, true); };
+  delBtn.onclick = async () => {
+    const evs = [...sel], n = res.chats.filter((c) => sel.has(c.event)).reduce((a, c) => a + c.n, 0);
+    if (!confirm(`Move ${n} photos from ${evs.length} chats to the Mac Trash? (Undo brings them back.)`)) return;
+    try { done(evs); const r = await api('/api/events/delete', 'POST', { events: evs }); toast(`${r.n} moved to Mac Trash`, { undo: true }); }
+    catch (e) { toast(e.message, { err: true }); show('review', null, true); }
+  };
+  keepBtn.onclick = async () => {
+    const evs = [...sel];
+    try { done(evs); await api('/api/review/chats/keep', 'POST', { events: evs }); toast(`${evs.length} chats kept`); }
+    catch (e) { toast(e.message, { err: true }); show('review', null, true); }
+  };
+  const card = (c) => {
+    const el = h('div', { class: 'rtile chatcard', onclick: () => { sel.has(c.event) ? sel.delete(c.event) : sel.add(c.event); paint(); } },
+      h('div', { class: 'cthumbs' }, c.thumbs.map((t) => h('img', { src: t, loading: 'lazy', alt: '' }))),
+      h('div', { class: 'cinfo' }, h('span', { class: 'chk' }, '✓'), h('b', {}, evInfo(c).title), h('span', { class: 'dim' }, `${c.n} photos · ${c.reason}`),
+        h('button', { class: 'btn', onclick: (ev) => { ev.stopPropagation(); show('events', { event: c.event }); } }, 'Open')));
+    cards[c.event] = el; return el;
+  };
+  const nums = res.chats.filter((c) => !c.saved), saved = res.chats.filter((c) => c.saved);
+  body.append(h('div', { class: 'note' }, 'Chats that are mostly flat listings, ads, payment screenshots or car-sale photos, with almost no people. Unsaved numbers are ticked; saved contacts are not. Tap a chat to tick or untick it.'));
+  if (nums.length) body.append(h('h3', { class: 'sec' }, `Unsaved numbers (${nums.length})`), h('div', { class: 'cgrid' }, nums.map(card)));
+  if (saved.length) body.append(h('h3', { class: 'sec' }, `Saved contacts & groups (${saved.length}) — check before deleting`), h('div', { class: 'cgrid' }, saved.map(card)));
+  body.append(h('div', { class: 'sticky' }, delBtn, keepBtn,
+    h('button', { class: 'btn', onclick: () => { res.chats.forEach((c) => sel.add(c.event)); paint(); } }, 'Tick all'),
+    h('button', { class: 'btn', onclick: () => { sel.clear(); paint(); } }, 'Untick all')));
   paint();
 }
 

@@ -385,6 +385,48 @@ def cluster_faces(c, link=0.50, merge=0.58, chunk=5000):
         c.executemany("update faces set cluster=? where id=?", [(cid, f) for f in groups[k]])
     c.commit(); log(f"faces: {len(rows)} unassigned, {len(good)} good -> {len(groups)} clusters ({sum(1 for g in groups if len(g) > 1)} with 2+)")
 
+# ---------------------------------------------------------------- chats to clear (listings, ads, receipts)
+CLUTTER = {"property": ["an empty room in a flat for rent", "a bedroom with a bed", "a kitchen", "a bathroom with a toilet",
+                        "an empty apartment hallway", "a hotel room"],
+           "ad": ["an advertisement poster with text", "a promotional flyer", "a jewellery shop advertisement",
+                  "a stock photo of a model", "a product photo for sale", "a sale banner", "an event invitation card"],
+           "receipt": ["a screenshot of a payment receipt", "a screenshot of a chat", "a screenshot of a phone screen", "a document with text"],
+           "car": ["a photo of a used car for sale"],
+           "keep": ["a photo of friends", "a family photo", "a selfie", "people at a party", "a child playing", "a couple",
+                    "a travel photo of a landscape", "food on a table", "people at a wedding"]}
+
+def chat_clutter(c, min_clutter=0.7, max_faces=0.2):
+    """Flag WhatsApp chats that are mostly property listings, ads/promos, payment screenshots or car-sale photos
+    and have few faces. The app shows them as one pile to keep or delete chat by chat."""
+    import torch
+    from transformers import CLIPModel, CLIPProcessor
+    if not os.path.exists(f"{META}/clip.npy"): return
+    c.execute("create table if not exists chat_flags(event TEXT PRIMARY KEY, n INT, clutter REAL, faces REAL, kind TEXT, decided TEXT)")
+    model = CLIPModel.from_pretrained(CLIP_ID, local_files_only=True).eval(); proc = CLIPProcessor.from_pretrained(CLIP_ID, local_files_only=True)
+    labs = [(k, t) for k, v in CLUTTER.items() for t in v]
+    with torch.no_grad():
+        t = proc(text=[x if x.startswith("a photo") else f"a photo of {x}" for _, x in labs], return_tensors="pt", padding=True)
+        T = model.text_projection(model.text_model(input_ids=t["input_ids"], attention_mask=t["attention_mask"]).pooler_output).numpy()
+    T /= np.linalg.norm(T, axis=1, keepdims=True)
+    E = np.load(f"{META}/clip.npy").astype(np.float32); I = np.load(f"{META}/clip_ids.npy"); pos = {int(x): k for k, x in enumerate(I)}
+    c.execute("create table if not exists event_labels(event TEXT PRIMARY KEY, label TEXT)")
+    skip = {r[0] for r in c.execute("select event from event_labels")}
+    skip |= {r[0] for r in c.execute("select distinct i.event from faces f join items i on i.id=f.item_id where f.person_id is not null")}
+    c.execute("delete from chat_flags where decided is null")
+    n = 0
+    for ev, cnt in c.execute("select event, count(*) from items where status!='trashed' and event like 'WhatsApp/%' "
+                             "and event != 'WhatsApp/_Unknown chat' group by event having count(*)>=3").fetchall():
+        if ev in skip or c.execute("select 1 from chat_flags where event=?", (ev,)).fetchone(): continue
+        rows = c.execute("select id, coalesce(n_faces,0) from items where event=? and status!='trashed'", (ev,)).fetchall()
+        ids = [r[0] for r in rows if r[0] in pos]
+        if not ids: continue
+        cls = [labs[j][0] for j in (E[[pos[i] for i in ids]] @ T.T).argmax(1)]
+        clutter = 1 - cls.count("keep") / len(cls); faces = sum(1 for r in rows if r[1] > 0) / len(rows)
+        if clutter >= min_clutter and faces < max_faces:
+            kind = max((k for k in CLUTTER if k != "keep"), key=cls.count)
+            c.execute("insert into chat_flags(event,n,clutter,faces,kind) values(?,?,?,?,?)", (ev, cnt, clutter, faces, kind)); n += 1
+    c.commit(); log(f"chats: {n} chats to clear")
+
 # ---------------------------------------------------------------- duplicates + review piles
 def groups_and_review(c, ham=10, cos=0.93):
     import imagehash
@@ -537,7 +579,7 @@ def questions(c):
     from collections import Counter
     log("questions:", dict(Counter(k for k, *_ in q)))
 
-STAGES = ["scan", "meta", "wa_dates", "thumbs", "clip", "faces", "cluster", "neighbours", "groups", "questions"]
+STAGES = ["scan", "meta", "wa_dates", "thumbs", "clip", "faces", "cluster", "neighbours", "groups", "questions", "chats"]
 
 def main():
     ap = argparse.ArgumentParser()
@@ -555,6 +597,7 @@ def main():
     if "neighbours" in st: neighbours(c)
     if "groups" in st: groups_and_review(c)
     if "questions" in st: questions(c)
+    if "chats" in st: chat_clutter(c)
 
 if __name__ == "__main__":
     main()
