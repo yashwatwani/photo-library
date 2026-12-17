@@ -1,0 +1,5 @@
+# Optional eyes-open / facing-camera check. MediaPipe needs Python 3.9-3.12.
+mediapipe
+numpy
+pillow
+pillow-heif

@@ -1,0 +1,11 @@
+# private: your own settings, notes, logs
+local.env
+RESUME.md
+CLAUDE.md
+*.log
+# environments, caches, models (downloaded by download_models.sh)
+.venv*/
+__pycache__/
+models/
+graphify-out/
+.DS_Store
